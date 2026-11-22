@@ -16,19 +16,38 @@ The application can:
 - track the current task status;
 - reject empty input and invalid operations.
 
-## Task Lifecycle
+## Concurrent Processing
 
-Each task goes through the following states:
+Create tasks with `CreateTask(entries)`, start workers with `Start(2, 10)`,
+and submit task IDs with `SubmitTask(id)`. Submission returns without waiting
+for analysis. Use `GetTask(id)` to retrieve the current state and result.
 
-`pending -> processing -> completed`
+The CLI uses 2 workers and a buffered channel with capacity 10.
+Each task analyzes one independent set of log entries. Workers are reused.
+`Start` requires at least 2 workers and a positive queue capacity.
 
-- `pending` — the task has been created and is waiting to be processed;
-- `processing` — the task is currently being processed;
-- `completed` — processing has finished and the result has been stored.
+A full queue returns `ErrQueueFull`; the task stays pending and may be submitted
+again. Duplicate submissions and submissions of completed tasks return an error.
 
-Only tasks with the `pending` status can be processed.
+Task lifecycle: `pending -> queued -> processing -> completed`.
+Analysis errors produce `failed` with an error message and no result.
+Failed and completed tasks cannot be submitted again.
+`ProcessTask` remains available for synchronous processing of pending tasks.
 
-Attempting to process a completed task again returns an error.
+A service mutex protects task IDs, submission, state claims and channel closure.
+Analysis runs outside the mutex. The repository uses an RWMutex and copies input
+and result data on reads and writes, so callers cannot mutate stored tasks.
+
+`Shutdown()` stops submissions, closes the queue and waits for workers to finish
+all accepted tasks. Workers exit after draining the queue. Concurrent or repeated
+shutdown calls are safe. A stopped pool cannot be restarted.
+Tasks may still be created and retrieved after shutdown, but cannot be submitted
+or processed synchronously.
+
+```text
+SubmitTask -> bounded channel -> workers -> analysis -> task storage
+GetTask ---------------------------------------------> task storage
+```
 
 ## Project Structure
 
@@ -143,5 +162,6 @@ go run ./cmd/sis
 gofmt -l .
 go vet ./...
 go test ./...
+go test -race ./...
 go build ./...
 ```

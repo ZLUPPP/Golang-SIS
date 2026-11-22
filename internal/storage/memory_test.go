@@ -78,3 +78,35 @@ func TestMemoryRepository_UpdateNotFound(t *testing.T) {
 		t.Errorf("error should be %v but is %v", domain.ErrTaskNotFound, err)
 	}
 }
+
+func TestMemoryRepository_CopiesTaskData(t *testing.T) {
+	repository := NewMemoryRepository()
+	task := domain.Task{ID: 1, Input: []domain.LogEntry{{Message: "original"}}, Result: &domain.AnalysisResult{Total: 1}}
+	if err := repository.Create(task); err != nil {
+		t.Fatal(err)
+	}
+	task.Input[0].Message = "changed"
+	task.Result.Total = 99
+	saved, err := repository.Get(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Input[0].Message != "original" || saved.Result.Total != 1 {
+		t.Fatal("stored task changed through input")
+	}
+	saved.Input[0].Message = "changed again"
+	saved.Result.Total = 42
+	saved, err = repository.Get(1)
+	if err != nil || saved.Input[0].Message != "original" || saved.Result.Total != 1 {
+		t.Fatal("stored task changed through retrieved task")
+	}
+	if err := repository.Update(task); err != nil {
+		t.Fatal(err)
+	}
+	task.Input[0].Message = "after update"
+	task.Result.Total = 0
+	saved, err = repository.Get(1)
+	if err != nil || saved.Input[0].Message != "changed" || saved.Result.Total != 99 {
+		t.Fatal("stored task changed after update")
+	}
+}

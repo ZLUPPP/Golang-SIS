@@ -82,7 +82,18 @@ Examples:
 		os.Exit(1)
 	}
 
-	processed, err := service.ProcessTask(task.ID)
+	if err := service.Start(2, 10); err != nil {
+		fmt.Fprintln(os.Stderr, "start workers:", err)
+		os.Exit(1)
+	}
+	if err := service.SubmitTask(task.ID); err != nil {
+		service.Shutdown()
+		fmt.Fprintln(os.Stderr, "submit task:", err)
+		os.Exit(1)
+	}
+	service.Shutdown()
+
+	processed, err := service.GetTask(task.ID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "process task:", err)
 		os.Exit(1)

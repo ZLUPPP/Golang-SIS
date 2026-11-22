@@ -1,6 +1,8 @@
 package application
 
 import (
+	"sync"
+
 	"log.analizer/internal/analyzer"
 	"log.analizer/internal/domain"
 )
@@ -8,67 +10,140 @@ import (
 type Service struct {
 	repository TaskRepository
 	nextID     int
+	mu         sync.Mutex
+	queue      chan int
+	workers    sync.WaitGroup
+	stopped    bool
+	analyze    func([]domain.LogEntry) (domain.AnalysisResult, error)
 }
 
 func NewService(repository TaskRepository) *Service {
-	return &Service{
-		repository: repository,
-		nextID:     1,
+	return &Service{repository: repository, nextID: 1, analyze: analyzer.Analyze}
+}
+
+func (s *Service) Start(workers, capacity int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped {
+		return domain.ErrServiceStopped
 	}
+	if s.queue != nil {
+		return domain.ErrServiceStarted
+	}
+	if workers < 2 || capacity < 1 {
+		return domain.ErrPoolConfig
+	}
+	s.queue = make(chan int, capacity)
+	s.workers.Add(workers)
+	for i := 0; i < workers; i++ {
+		go s.work()
+	}
+	return nil
 }
 
 func (s *Service) CreateTask(input []domain.LogEntry) (domain.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	if len(input) == 0 {
 		return domain.Task{}, domain.ErrEmptyInput
 	}
-
-	task := domain.Task{ID: s.nextID, Input: input, Status: domain.StatusPending}
-
-	err := s.repository.Create(task)
-	if err != nil {
+	task := domain.Task{ID: s.nextID, Input: append([]domain.LogEntry(nil), input...), Status: domain.StatusPending}
+	if err := s.repository.Create(task); err != nil {
 		return domain.Task{}, err
 	}
-
 	s.nextID++
 	return task, nil
 }
 
 func (s *Service) GetTask(id int) (domain.Task, error) {
+	return s.repository.Get(id)
+}
+
+func (s *Service) SubmitTask(id int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.stopped {
+		return domain.ErrServiceStopped
+	}
+	if s.queue == nil {
+		return domain.ErrServiceNotStarted
+	}
 	task, err := s.repository.Get(id)
 	if err != nil {
-		return domain.Task{}, err
+		return err
 	}
-
-	return task, nil
+	if task.Status != domain.StatusPending {
+		return domain.ErrTaskInvalidStatus
+	}
+	if len(s.queue) == cap(s.queue) {
+		return domain.ErrQueueFull
+	}
+	task.Status = domain.StatusQueued
+	if err := s.repository.Update(task); err != nil {
+		return err
+	}
+	s.queue <- id
+	return nil
 }
 
 func (s *Service) ProcessTask(id int) (domain.Task, error) {
+	return s.process(id, domain.StatusPending)
+}
+
+func (s *Service) process(id int, expected domain.TaskStatus) (domain.Task, error) {
+	s.mu.Lock()
+	if expected == domain.StatusPending && s.stopped {
+		s.mu.Unlock()
+		return domain.Task{}, domain.ErrServiceStopped
+	}
 	task, err := s.repository.Get(id)
 	if err != nil {
+		s.mu.Unlock()
 		return domain.Task{}, err
 	}
-
-	if task.Status != domain.StatusPending {
+	if task.Status != expected {
+		s.mu.Unlock()
 		return domain.Task{}, domain.ErrTaskInvalidStatus
 	}
-
 	task.Status = domain.StatusProcessing
 	err = s.repository.Update(task)
+	s.mu.Unlock()
 	if err != nil {
 		return domain.Task{}, err
 	}
 
-	result, err := analyzer.Analyze(task.Input)
-	if err != nil {
-		return domain.Task{}, err
-	}
-
-	task.Result = &result
+	result, processErr := s.analyze(task.Input)
 	task.Status = domain.StatusCompleted
-	err = s.repository.Update(task)
-	if err != nil {
+	if processErr != nil {
+		task.Status = domain.StatusFailed
+		task.Error = processErr.Error()
+	} else {
+		task.Result = &result
+	}
+	if err := s.repository.Update(task); err != nil {
 		return domain.Task{}, err
 	}
+	return task, processErr
+}
 
-	return task, nil
+func (s *Service) work() {
+	defer s.workers.Done()
+	for id := range s.queue {
+		s.process(id, domain.StatusQueued)
+	}
+}
+
+func (s *Service) Shutdown() {
+	s.mu.Lock()
+	if !s.stopped {
+		s.stopped = true
+		if s.queue != nil {
+			close(s.queue)
+		}
+	}
+	s.mu.Unlock()
+	s.workers.Wait()
 }
