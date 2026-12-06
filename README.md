@@ -165,3 +165,30 @@ go test ./...
 go test -race ./...
 go build ./...
 ```
+## HTTP server
+
+Run `go run ./cmd/server` or build with `go build -o server.exe ./cmd/server` and run `.\server.exe`. The default address is `localhost:8080`. Set a different address with `-addr`.
+
+Create a task from PowerShell:
+
+```powershell
+Invoke-RestMethod http://localhost:8080/tasks -Method Post -ContentType application/json -Body '{"entries":[{"level":"ERROR","message":"disk full"}]}'
+```
+
+Each entry requires a level (INFO, WARN or ERROR) and a nonblank message. The maximum request size is 1 MiB. The server stores the task and submits its ID to the existing queue. It returns HTTP 202 immediately with the state at acceptance:
+
+```json
+{"id":1,"status":"queued"}
+```
+
+Retrieve it with `Invoke-RestMethod http://localhost:8080/tasks/1`. A completed response looks like:
+
+```json
+{"id":1,"status":"completed","result":{"Total":1,"InfoCount":0,"WarnCount":0,"ErrorCount":1,"MostCommonError":"disk full"}}
+```
+
+Invalid input returns 400, unknown IDs return 404, a full queue returns 429, and shutdown rejects submissions with 503. Rejected requests do not create tasks.
+
+Request cancellation is checked before admission. Once accepted, each analysis uses its own 30-second timeout starting when processing begins. The analyzer checks the context between entries. A timeout produces a failed task with an error message.
+
+Ctrl+C closes admissions and the queue. The HTTP server finishes active requests while workers drain accepted tasks. Both share a 10-second shutdown deadline. If it expires, the server closes remaining connections, reports the error and exits with a failure status.

@@ -1,7 +1,9 @@
 package application
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	"log.analizer/internal/analyzer"
 	"log.analizer/internal/domain"
@@ -13,12 +15,13 @@ type Service struct {
 	mu         sync.Mutex
 	queue      chan int
 	workers    sync.WaitGroup
+	done       chan struct{}
 	stopped    bool
-	analyze    func([]domain.LogEntry) (domain.AnalysisResult, error)
+	analyze    func(context.Context, []domain.LogEntry) (domain.AnalysisResult, error)
 }
 
 func NewService(repository TaskRepository) *Service {
-	return &Service{repository: repository, nextID: 1, analyze: analyzer.Analyze}
+	return &Service{repository: repository, nextID: 1, done: make(chan struct{}), analyze: analyzer.AnalyzeContext}
 }
 
 func (s *Service) Start(workers, capacity int) error {
@@ -54,6 +57,33 @@ func (s *Service) CreateTask(input []domain.LogEntry) (domain.Task, error) {
 		return domain.Task{}, err
 	}
 	s.nextID++
+	return task, nil
+}
+
+func (s *Service) CreateAndSubmit(ctx context.Context, input []domain.LogEntry) (domain.Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return domain.Task{}, err
+	}
+	if s.stopped {
+		return domain.Task{}, domain.ErrServiceStopped
+	}
+	if s.queue == nil {
+		return domain.Task{}, domain.ErrServiceNotStarted
+	}
+	if len(input) == 0 {
+		return domain.Task{}, domain.ErrEmptyInput
+	}
+	if len(s.queue) == cap(s.queue) {
+		return domain.Task{}, domain.ErrQueueFull
+	}
+	task := domain.Task{ID: s.nextID, Input: input, Status: domain.StatusQueued}
+	if err := s.repository.Create(task); err != nil {
+		return domain.Task{}, err
+	}
+	s.nextID++
+	s.queue <- task.ID
 	return task, nil
 }
 
@@ -115,7 +145,12 @@ func (s *Service) process(id int, expected domain.TaskStatus) (domain.Task, erro
 		return domain.Task{}, err
 	}
 
-	result, processErr := s.analyze(task.Input)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	result, processErr := s.analyze(ctx, task.Input)
+	if processErr == nil {
+		processErr = ctx.Err()
+	}
+	cancel()
 	task.Status = domain.StatusCompleted
 	if processErr != nil {
 		task.Status = domain.StatusFailed
@@ -136,14 +171,25 @@ func (s *Service) work() {
 	}
 }
 
-func (s *Service) Shutdown() {
+func (s *Service) StopAccepting() {
 	s.mu.Lock()
 	if !s.stopped {
 		s.stopped = true
 		if s.queue != nil {
 			close(s.queue)
 		}
+		go func() { s.workers.Wait(); close(s.done) }()
 	}
 	s.mu.Unlock()
-	s.workers.Wait()
+}
+
+func (s *Service) Shutdown() { s.StopAccepting(); <-s.done }
+
+func (s *Service) Wait(ctx context.Context) error {
+	select {
+	case <-s.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

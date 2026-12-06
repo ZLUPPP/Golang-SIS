@@ -1,6 +1,7 @@
 package application
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -34,7 +35,7 @@ func TestService_WorkerPool(t *testing.T) {
 	service := NewService(storage.NewMemoryRepository())
 	started := make(chan struct{}, 4)
 	release := make(chan struct{})
-	service.analyze = func(input []domain.LogEntry) (domain.AnalysisResult, error) {
+	service.analyze = func(_ context.Context, input []domain.LogEntry) (domain.AnalysisResult, error) {
 		started <- struct{}{}
 		<-release
 		return analyzer.Analyze(input)
@@ -151,7 +152,7 @@ func TestService_PoolErrors(t *testing.T) {
 
 func TestService_ProcessingFailure(t *testing.T) {
 	service := NewService(storage.NewMemoryRepository())
-	service.analyze = func([]domain.LogEntry) (domain.AnalysisResult, error) {
+	service.analyze = func(context.Context, []domain.LogEntry) (domain.AnalysisResult, error) {
 		return domain.AnalysisResult{}, domain.ErrEmptyInput
 	}
 	if err := service.Start(2, 1); err != nil {
@@ -263,7 +264,7 @@ func TestService_ReadWhileProcessing(t *testing.T) {
 	service := NewService(storage.NewMemoryRepository())
 	started := make(chan struct{}, 1)
 	release := make(chan struct{})
-	service.analyze = func(input []domain.LogEntry) (domain.AnalysisResult, error) {
+	service.analyze = func(_ context.Context, input []domain.LogEntry) (domain.AnalysisResult, error) {
 		started <- struct{}{}
 		<-release
 		return analyzer.Analyze(input)
